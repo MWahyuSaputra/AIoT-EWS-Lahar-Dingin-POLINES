@@ -1,74 +1,61 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Drop-in Replacement untuk RS485Manager di Mode DUMMY.
+Menghasilkan data tersimulasi yang akurat secara semantik sesuai kontrak Modbus riil.
+"""
+
 import time
-import math
 import random
-from typing import Dict, Tuple
+import logging
 
-class DummySensorManager:
-    """Menyediakan simulasi pembacaan data sensor multi-parameter EWS."""
-    def __init__(self):
-        # Inisialisasi status dasar lingkungan (Baseline)
-        self.weather_state = 0   # 0: Cerah, 1: Gerimis, 2: Hujan Badai/Ekstrem
-        self.current_wl    = 45.2  # Ketinggian air awal sungai (cm)
-        self.wire_lengths  = [80.0, 80.0, 80.0, 80.0, 80.0] # Panjang awal kawat ekstensometer (cm)
+class DummyRS485Manager:
+    def __init__(self, port="DUMMY_PORT", default_baudrate=9600, timeout=1.0):
+        self.port = port
+        self.default_baudrate = default_baudrate
+        logging.info("[DUMMY] DummyRS485Manager Initialized. Hardware bypassed.")
 
-    def read_all_sensors(self) -> Tuple[Dict[str, float], int]:
-        """
-        Mensimulasikan polling Modbus RS485 secara sychronous.
-        Mengembalikan: (Dictionary Telemetri, Integer Bitmask Status Kesehatan)
-        """
-        # Nilai awal desimal 255 (Biner: 11111111) -> Semua sensor dianggap sehat/OK
-        status_bitmask = 0xFF 
+    def read_register(self, slave_id, registeraddress, number_of_decimals=0, functioncode=3, signed=False, baudrate=None):
+        # Fallback ke read_registers tunggal
+        vals, status = self.read_registers(slave_id, registeraddress, 1, functioncode, baudrate)
+        if status and vals:
+            return vals[0], True
+        return None, False
 
-        # 1. Simulasi Perubahan Cuaca Probabilistik
-        if random.random() < 0.03: # 3% peluang cuaca bergeser tiap siklus
-            self.weather_state = random.choice([0, 1, 2])
-
-        # 2. Pemodelan Sensor Curah Hujan (Rain Gauge)
-        if self.weather_state == 0:   rain_val = 0.0
-        elif self.weather_state == 1: rain_val = random.uniform(2.0, 12.0)
-        else:                         rain_val = random.uniform(25.0, 65.0) # Intensitas tinggi pemicu lahar
-
-        # 3. Pemodelan Sensor Tinggi Muka Air (Water Level)
-        if self.weather_state == 2:
-            # Jika hujan badai, permukaan air sungai merangkak naik secara akumulatif
-            self.current_wl = min(350.0, self.current_wl + random.uniform(1.5, 6.0))
-        else:
-            # Jika cerah, air berangsur surut menuju ambang batas normal 40 cm
-            self.current_wl = max(40.0, self.current_wl - random.uniform(0.1, 0.8))
+    def read_registers(self, slave_id, registeraddress, number_of_registers, functioncode=3, baudrate=None):
+        # Simulasi latensi RS485 fisik (berkisar 30ms - 80ms)
+        time.sleep(random.uniform(0.03, 0.08))
         
-        # Injeksi sinyal sinus untuk meniru riak gelombang air dan noise pembacaan ultrasonik
-        wl_final = self.current_wl + (math.sin(time.time() / 8.0) * 1.5) + random.uniform(-0.2, 0.2)
-
-        # 4. Pemodelan Sensor Getaran Tanah (Piezoelectric)
-        # Noise mekanis tanah konstan berada di batas sangat rendah (g-force)
-        piezo_val = random.uniform(0.005, 0.02) 
-        if self.weather_state == 2 and random.random() < 0.15:
-            # Ada peluang 15% getaran melonjak tajam saat banjir bandang (efek batuan vulkanik)
-            piezo_val = random.uniform(1.8, 4.2)
-
-        # 5. Pemodelan Sensor Kawat Tergeser / Putus (Wire Extensometer)
-        for i in range(5):
-            if random.random() < 0.008: # 0.8% peluang longsor merusak sirkuit sensor kawat
-                # Meniru kegagalan hardware legacy: kawat putus terbaca 0 atau nilai jenuh 999
-                self.wire_lengths[i] = random.choice([0.0, 999.0])
-                # Eksekusi Operasi Bitwise AND Not (~): Ubah bit sensor ke-i menjadi 0 (Error flag)
-                status_bitmask &= ~(1 << (i + 3))
-            elif self.weather_state == 2 and random.random() < 0.05:
-                # Pergeseran tanah bertahap karena erosi air hujan (gradual movement)
-                self.wire_lengths[i] = min(250.0, self.wire_lengths[i] + random.uniform(0.5, 3.0))
-
-        # Pengumpulan dataset terstruktur kompak
-        telemetry = {
-            "wl":  round(wl_final, 1),
-            "rn":  round(rain_val, 1),
-            "pz":  round(piezo_val, 4),
-            "w1":  round(self.wire_lengths[0], 1),
-            "w2":  round(self.wire_lengths[1], 1),
-            "w3":  round(self.wire_lengths[2], 1),
-            "w4":  round(self.wire_lengths[3], 1),
-            "w5":  round(self.wire_lengths[4], 1),
-            "bat": round(random.uniform(3.15, 3.30), 2), # Tegangan internal modul daya LiFePO4
-            "c_t": round(random.uniform(42.0, 52.0), 1)  # Diagnostik temperatur internal SoC Orange Pi
-        }
-        
-        return telemetry, status_bitmask
+        # SLAVE 2: Water Level & Tegangan
+        if slave_id == 2:
+            # Nilai riil di lapangan berkisar ~2740 hingga 2780. 
+            # Rumus WL: 2752 - raw[0]
+            raw_wl = random.randint(2700, 2760) 
+            raw_teg = 6222 # Register 2 konstan berdasarkan audit
+            return [raw_wl, raw_teg][:number_of_registers], True
+            
+        # SLAVE 11: Rain Gauge
+        elif slave_id == 11:
+            # Simulasi hujan raw 0 - 50 (Nantinya dibagi 10.0 = 0.0 - 5.0 mm)
+            raw_rain = random.randint(0, 50) if random.random() > 0.7 else 0
+            return [raw_rain, 0][:number_of_registers], True
+            
+        # SLAVE 10: Vibration (Piezo)
+        elif slave_id == 10:
+            # Simulasi 6 register getaran (mayoritas tenang/0, kadang ada getaran kecil)
+            vibs = [
+                random.randint(0, 5) if random.random() > 0.8 else 0,
+                0, 0,
+                random.randint(0, 3) if random.random() > 0.8 else 0,
+                0, 0
+            ]
+            return vibs[:number_of_registers], True
+            
+        # SLAVE 20-24: Wire Sensors
+        elif slave_id in [20, 21, 22, 23, 24]:
+            # Simulasi wire tidak ada pergerakan (0)
+            return [0, 0][:number_of_registers], True
+            
+        logging.warning(f"[DUMMY] Read FAILED - Slave {slave_id} tidak dikenali dalam kontrak.")
+        return None, False
